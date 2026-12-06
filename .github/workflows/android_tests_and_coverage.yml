@@ -692,12 +692,24 @@ jobs:
         run: |
           bazel run //scripts:coverage_reporter -- $(pwd) pb_files.txt
 
+      # The PR number is saved alongside the report since comment_coverage_report.yml runs via
+      # workflow_run, which (for PRs from forks) doesn't otherwise provide the PR number.
+      - name: Save PR number for the coverage comment
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p coverage_reports
+          echo "$PR_NUMBER" > coverage_reports/pr_number.txt
+
       - name: Upload Generated Markdown Report
         uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }} # IMPORTANT: Upload reports regardless of success or failure status
         with:
           name: final-coverage-report
-          path: coverage_reports/CoverageReport.md
+          path: |
+            coverage_reports/CoverageReport.md
+            coverage_reports/pr_number.txt
 
   # Reference: https://github.community/t/127354/7.
   check_coverage_results:

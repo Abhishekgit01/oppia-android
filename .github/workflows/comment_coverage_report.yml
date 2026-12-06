@@ -2,60 +2,87 @@
 
 name: Comment Coverage Report
 
-# Controls when the action will run. Triggers the workflow  on pull request events
-# (opened, synchronize, reopened)
-
+# Runs once the tests & coverage workflow completes rather than starting alongside it and polling
+# for it to finish (which occupied a runner for the whole duration of the tests). Note that
+# workflow_run always uses this file from the default branch, and it has write access to the
+# repository even for PRs from forks, so it must treat everything from the triggering run (such as
+# its artifacts) as untrusted input.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["Android Tests and Coverage"]
+    types: [completed]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
-  check_code_coverage_completed:
-    name: Check code coverage completed
-    runs-on: ubuntu-24.04
-    outputs:
-      conclusion: ${{ steps.wait-for-coverage.outputs.run-conclusion }}
-    steps:
-      - name: Wait for code coverage to complete
-        id: wait-for-coverage
-        uses: ArcticLampyrid/action-wait-for-workflow@v1.3.0
-        with:
-          workflow: android_tests_and_coverage.yml
-          sha: auto
-          allowed-conclusions: |
-            success
-            failure
-            action_required
-
-      - name: Conclusion Analysis
-        if: steps.wait-for-coverage.outputs.run-conclusion == 'action_required'
-        run: |
-          echo "::error::First-time contributor workflows require manual approval. After approval, please re-run the comment coverage workflows to post the coverage report."
-          exit 1
-
   comment_coverage_report:
     name: Comment Code Coverage Report
-    needs: check_code_coverage_completed
+    # Only PR runs have a PR to comment on, and cancelled runs (e.g. superseded by a newer push)
+    # don't have a complete report.
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled' }}
     permissions:
+      actions: read
       pull-requests: write
-
-    # The expression if: ${{ !cancelled() }} runs a job or step regardless of its success or failure while responding to cancellations,
-    # serving as a cancellation-compliant alternative to if: ${{ always() }} in concurrent workflows.
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Find the latest Code Coverage Report Comment
+      - name: Download Generated Markdown Report
+        id: download-report
+        uses: actions/download-artifact@v8
+        # The report won't exist if the coverage jobs didn't run (e.g. because the tests failed).
+        continue-on-error: true
+        with:
+          name: final-coverage-report
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      # The PR number comes from an artifact produced by the PR's own code, so it's verified to be a
+      # number that corresponds to an open PR whose head is the commit that was tested before using
+      # it. This ensures a run can only ever comment on its own PR.
+      - name: Verify PR number
+        id: verify-pr
+        if: ${{ steps.download-report.outcome == 'success' }}
         uses: actions/github-script@v8
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('pr_number.txt') || !fs.existsSync('CoverageReport.md')) {
+              core.setFailed('The coverage report artifact is missing expected files.');
+              return;
+            }
+            const prNumberText = fs.readFileSync('pr_number.txt', 'utf8').trim();
+            if (!/^[0-9]+$/.test(prNumberText)) {
+              core.setFailed(`Invalid PR number in artifact: '${prNumberText}'.`);
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(prNumberText),
+            });
+            if (pr.head.sha !== process.env.HEAD_SHA) {
+              core.setFailed(
+                `PR #${pr.number}'s head (${pr.head.sha}) doesn't match the tested commit` +
+                  ` (${process.env.HEAD_SHA}); it may have been updated since. Skipping the comment.`
+              );
+              return;
+            }
+            core.setOutput('pr-number', String(pr.number));
+
+      - name: Find the latest Code Coverage Report Comment
+        if: ${{ steps.verify-pr.outputs.pr-number != '' }}
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ steps.verify-pr.outputs.pr-number }}
         with:
            script: |
              const comments = await github.paginate(github.rest.issues.listComments, {
                owner: context.repo.owner,
                repo: context.repo.repo,
-               issue_number: ${{ github.event.pull_request.number }},
+               issue_number: Number(process.env.PR_NUMBER),
              });
 
              for (let i = comments.length - 1; i >= 0; i--) {
@@ -66,42 +93,8 @@ jobs:
                }
              }
 
-      - name: Find CI workflow run for PR
-        id: find-workflow-run
-        uses: actions/github-script@v8
-        continue-on-error: true
-        with:
-          script: |
-            // Find the last successful workflow run for the current PR's head
-            const { owner, repo } = context.repo;
-            const runsResponse = await github.rest.actions.listWorkflowRuns({
-              owner,
-              repo,
-              workflow_id: 'android_tests_and_coverage.yml',
-              event: 'pull_request',
-              head_sha: '${{ github.event.pull_request.head.sha }}',
-            });
-
-            const runs = runsResponse.data.workflow_runs;
-            runs.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-
-            const run = runs[0];
-            if(!run) {
-              core.setFailed('Could not find a successful workflow run for the PR');
-              return;
-            }
-
-            core.setOutput('run-id', run.id);
-
-      - name: Download Generated Markdown Report
-        uses: actions/download-artifact@v8
-        if: ${{ !cancelled() }} # IMPORTANT: Upload reports regardless of success or failure status
-        with:
-          name: final-coverage-report
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ steps.find-workflow-run.outputs.run-id }}
-
       - name: Compare Current Coverage Report with the Latest Coverage Report
+        if: ${{ steps.verify-pr.outputs.pr-number != '' }}
         run: |
           if [ -f latest_code_coverage_comment.md ]; then
             sed -i -e '$a\' CoverageReport.md
@@ -121,8 +114,8 @@ jobs:
           fi
 
       - name: Upload Coverage Report as PR Comment
-        if: ${{ env.skip_coverage_comment == 'false' }}
+        if: ${{ steps.verify-pr.outputs.pr-number != '' && env.skip_coverage_comment == 'false' }}
         uses: peter-evans/create-or-update-comment@v5
         with:
-          issue-number: ${{ github.event.pull_request.number }}
+          issue-number: ${{ steps.verify-pr.outputs.pr-number }}
           body-path: 'CoverageReport.md'
