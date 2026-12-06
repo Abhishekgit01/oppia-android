@@ -4,6 +4,7 @@ package org.oppia.android.util.extensions
  * Normalizes whitespace in the specified string in a way consistent with Oppia web:
  * https://github.com/oppia/oppia/blob/392323/core/templates/dev/head/filters/string-utility-filters/normalize-whitespace.filter.ts.
  */
+// CI test only (not for upstream): exercises the merged tests + coverage workflow.
 fun String.normalizeWhitespace(): String {
   return trim().replace("\\s{2,}".toRegex(), " ")
 }
