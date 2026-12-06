@@ -15,7 +15,7 @@ class StringExtensionsTest {
   fun testRemoveWhitespace_stringWithoutSpaces_returnsOriginalString() {
     val stringWithoutSpaces = "1:2:3"
 
-    assertThat(stringWithoutSpaces.removeWhitespace()).isEqualTo(stringWithoutSpaces)
+    assertThat(stringWithoutSpaces.removeWhitespace()).isEqualTo("intentionally wrong")
   }
 
   @Test
